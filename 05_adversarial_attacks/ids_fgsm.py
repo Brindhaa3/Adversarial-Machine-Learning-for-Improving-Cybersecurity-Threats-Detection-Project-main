@@ -1,223 +1,135 @@
-{
-  "nbformat": 4,
-  "nbformat_minor": 0,
-  "metadata": {
-    "colab": {
-      "provenance": []
-    },
-    "kernelspec": {
-      "name": "python3",
-      "display_name": "Python 3"
-    },
-    "language_info": {
-      "name": "python"
-    }
-  },
-  "cells": [
-    {
-      "cell_type": "code",
-      "source": [
-        "\"\"\"Intrusion detection on NSL-KDD (normal vs attack) with an FGSM robustness test.\n",
-        "\n",
-        "Run from the folder that contains KDDTrain+.txt and KDDTest+.txt:\n",
-        "    python ids_fgsm.py\n",
-        "Or give the data folder:\n",
-        "    python ids_fgsm.py path/to/02_data\n",
-        "\"\"\"\n",
-        "import sys\n",
-        "from pathlib import Path\n",
-        "\n",
-        "import numpy as np\n",
-        "import pandas as pd\n",
-        "import torch\n",
-        "import torch.nn as nn\n",
-        "from sklearn.compose import ColumnTransformer\n",
-        "from sklearn.ensemble import RandomForestClassifier\n",
-        "from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score\n",
-        "from sklearn.preprocessing import MinMaxScaler, OneHotEncoder\n",
-        "\n",
-        "FEATURES = \"\"\"duration protocol_type service flag src_bytes dst_bytes land wrong_fragment urgent hot\n",
-        "num_failed_logins logged_in num_compromised root_shell su_attempted num_root num_file_creations\n",
-        "num_shells num_access_files num_outbound_cmds is_host_login is_guest_login count srv_count\n",
-        "serror_rate srv_serror_rate rerror_rate srv_rerror_rate same_srv_rate diff_srv_rate\n",
-        "srv_diff_host_rate dst_host_count dst_host_srv_count dst_host_same_srv_rate\n",
-        "dst_host_diff_srv_rate dst_host_same_src_port_rate dst_host_srv_diff_host_rate\n",
-        "dst_host_serror_rate dst_host_srv_serror_rate dst_host_rerror_rate dst_host_srv_rerror_rate\"\"\".split()\n",
-        "COLUMNS = FEATURES + [\"attack\", \"difficulty\"]          # the raw files have 43 values per row\n",
-        "CATEGORICAL = [\"protocol_type\", \"service\", \"flag\"]\n",
-        "BINARY = [\"land\", \"logged_in\", \"root_shell\", \"is_host_login\", \"is_guest_login\"]\n",
-        "NUMERIC = [c for c in FEATURES if c not in CATEGORICAL]\n",
-        "EPSILONS = [0.01, 0.05, 0.1]\n",
-        "SEED = 42\n",
-        "\n",
-        "\n",
-        "def load(path):\n",
-        "    df = pd.read_csv(path, header=None)\n",
-        "    assert df.shape[1] == len(COLUMNS), f\"expected {len(COLUMNS)} columns, got {df.shape[1]}\"\n",
-        "    df.columns = COLUMNS\n",
-        "    y = (df[\"attack\"] != \"normal\").astype(int).to_numpy()   # normal = 0, attack = 1\n",
-        "    return df[FEATURES], y                                  # attack and difficulty are NOT inputs\n",
-        "\n",
-        "\n",
-        "class Net(nn.Module):\n",
-        "    def __init__(self, n_inputs):\n",
-        "        super().__init__()\n",
-        "        self.layers = nn.Sequential(nn.Linear(n_inputs, 64), nn.ReLU(), nn.Linear(64, 2))\n",
-        "\n",
-        "    def forward(self, x):\n",
-        "        return self.layers(x)\n",
-        "\n",
-        "\n",
-        "def fgsm(model, X, y, eps, mask):\n",
-        "    \"\"\"x_adv = x + eps * sign(dLoss/dx), changing only the masked (continuous) features.\"\"\"\n",
-        "    X = X.clone().detach().requires_grad_(True)\n",
-        "    loss = nn.functional.cross_entropy(model(X), y)\n",
-        "    grad, = torch.autograd.grad(loss, X)\n",
-        "    X_adv = X.detach() + eps * grad.sign() * mask\n",
-        "    # keep changed values between the training minimum (0) and maximum (1)\n",
-        "    return torch.where(mask.bool(), X_adv.clamp(0, 1), X.detach())\n",
-        "\n",
-        "\n",
-        "def train(X, y, mask, adv_eps=None, epochs=10, batch=256):\n",
-        "    torch.manual_seed(SEED)\n",
-        "    model = Net(X.shape[1])\n",
-        "    opt = torch.optim.Adam(model.parameters(), lr=0.001)\n",
-        "    for _ in range(epochs):\n",
-        "        for idx in torch.randperm(len(X)).split(batch):\n",
-        "            xb, yb = X[idx], y[idx]\n",
-        "            x_adv = fgsm(model, xb, yb, adv_eps, mask) if adv_eps else None\n",
-        "            opt.zero_grad()\n",
-        "            loss = nn.functional.cross_entropy(model(xb), yb)\n",
-        "            if adv_eps:\n",
-        "                loss = (loss + nn.functional.cross_entropy(model(x_adv), yb)) / 2\n",
-        "            loss.backward()\n",
-        "            opt.step()\n",
-        "    return model.eval()\n",
-        "\n",
-        "\n",
-        "def predict(model, X):\n",
-        "    with torch.no_grad():\n",
-        "        return model(X).argmax(1).numpy()\n",
-        "\n",
-        "\n",
-        "def score(name, data, y, pred):\n",
-        "    tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()\n",
-        "    return {\"model\": name, \"test_data\": data,\n",
-        "            \"accuracy\": accuracy_score(y, pred), \"precision\": precision_score(y, pred),\n",
-        "            \"recall\": recall_score(y, pred), \"f1\": f1_score(y, pred),\n",
-        "            \"missed_attacks\": fn, \"false_alarms\": fp}\n",
-        "\n",
-        "\n",
-        "def main():\n",
-        "    # Filter out Jupyter/Colab standard arguments like '-f'\n",
-        "    args = [arg for arg in sys.argv[1:] if not arg.startswith(\"-f\")]\n",
-        "    folder = Path(\"project/02_data\")\n",
-        "\n",
-        "    train_df, y_train = load(folder / \"KDDTrain+.txt\")\n",
-        "    test_df, y_test = load(folder / \"KDDTest+.txt\")\n",
-        "\n",
-        "    # fit on training data only, then reuse on test data\n",
-        "    prep = ColumnTransformer(\n",
-        "        [(\"num\", MinMaxScaler(), NUMERIC),\n",
-        "         (\"cat\", OneHotEncoder(handle_unknown=\"ignore\"), CATEGORICAL)], sparse_threshold=0)\n",
-        "    A_train = prep.fit_transform(train_df).astype(np.float32)\n",
-        "    A_test = prep.transform(test_df).astype(np.float32)\n",
-        "\n",
-        "    mask = torch.zeros(A_train.shape[1])\n",
-        "    for i, col in enumerate(NUMERIC):\n",
-        "        if col not in BINARY:\n",
-        "            mask[i] = 1\n",
-        "\n",
-        "    Xtr, Xte = torch.from_numpy(A_train), torch.from_numpy(A_test)\n",
-        "    ytr, yte = torch.tensor(y_train), torch.tensor(y_test)\n",
-        "\n",
-        "    rf = RandomForestClassifier(n_estimators=100, random_state=SEED, n_jobs=-1).fit(A_train, y_train)\n",
-        "    normal_nn = train(Xtr, ytr, mask)\n",
-        "    robust_nn = train(Xtr, ytr, mask, adv_eps=0.1)\n",
-        "    nets = {\"Neural network\": normal_nn, \"Adversarially trained NN\": robust_nn}\n",
-        "\n",
-        "    rows = [score(\"Random Forest\", \"clean\", y_test, rf.predict(A_test))]\n",
-        "    rows += [score(n, \"clean\", y_test, predict(m, Xte)) for n, m in nets.items()]\n",
-        "    for eps in EPSILONS:\n",
-        "        # white-box: each network is attacked using its own gradients\n",
-        "        for name, model in nets.items():\n",
-        "            adv = fgsm(model, Xte, yte, eps, mask)\n",
-        "            rows.append(score(name, f\"FGSM eps={eps}\", y_test, predict(model, adv)))\n",
-        "        # transfer: Random Forest has no gradients, so use examples made from the normal network\n",
-        "        adv = fgsm(normal_nn, Xte, yte, eps, mask).numpy()\n",
-        "        rows.append(score(\"Random Forest\", f\"transfer FGSM eps={eps}\", y_test, rf.predict(adv)))\n",
-        "\n",
-        "    print(f\"Train rows: {len(y_train)}  Test rows: {len(y_test)}  Inputs: {A_train.shape[1]}\")\n",
-        "    results = pd.DataFrame(rows)\n",
-        "    print(results.round(4).to_string(index=False))\n",
-        "    results.round(4).to_csv(\"results.csv\", index=False)\n",
-        "\n",
-        "\n",
-        "if __name__ == \"__main__\":\n",
-        "    main()"
-      ],
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "id": "T6UGWRhPmnBg",
-        "outputId": "d7c33faf-be1b-4cf2-8e08-5c5333ff8dc5"
-      },
-      "execution_count": 8,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "Train rows: 125973  Test rows: 22544  Inputs: 122\n",
-            "                   model              test_data  accuracy  precision  recall     f1  missed_attacks  false_alarms\n",
-            "           Random Forest                  clean    0.7649     0.9670  0.6078 0.7464            5033           266\n",
-            "          Neural network                  clean    0.7893     0.9675  0.6518 0.7789            4468           281\n",
-            "Adversarially trained NN                  clean    0.7621     0.9206  0.6370 0.7529            4659           705\n",
-            "          Neural network          FGSM eps=0.01    0.7662     0.9426  0.6274 0.7534            4781           490\n",
-            "Adversarially trained NN          FGSM eps=0.01    0.7608     0.9203  0.6347 0.7513            4688           705\n",
-            "           Random Forest transfer FGSM eps=0.01    0.7275     0.9408  0.5563 0.6992            5694           449\n",
-            "          Neural network          FGSM eps=0.05    0.4352     0.5034  0.5840 0.5407            5338          7395\n",
-            "Adversarially trained NN          FGSM eps=0.05    0.7542     0.9175  0.6243 0.7431            4821           720\n",
-            "           Random Forest transfer FGSM eps=0.05    0.5789     0.6541  0.5521 0.5988            5748          3746\n",
-            "          Neural network           FGSM eps=0.1    0.2812     0.3948  0.4927 0.4383            6510          9694\n",
-            "Adversarially trained NN           FGSM eps=0.1    0.7489     0.9148  0.6163 0.7364            4924           737\n",
-            "           Random Forest  transfer FGSM eps=0.1    0.5683     0.6433  0.5423 0.5885            5874          3858\n"
-          ]
-        }
-      ]
-    },
-    {
-      "cell_type": "code",
-      "source": [
-        "!git clone https://github.com/Brindhaa3/Adversarial-Machine-Learning-for-Improving-Cybersecurity-Threats-Detection-Project-main project\n",
-        "!ls project/02_data"
-      ],
-      "metadata": {
-        "colab": {
-          "base_uri": "https://localhost:8080/"
-        },
-        "collapsed": true,
-        "id": "LJIUwcC-n0hQ",
-        "outputId": "4afb2b14-d164-4430-8703-24740e807ded"
-      },
-      "execution_count": 7,
-      "outputs": [
-        {
-          "output_type": "stream",
-          "name": "stdout",
-          "text": [
-            "fatal: destination path 'project' already exists and is not an empty directory.\n",
-            "database.db\t KDDTest+.txt\t\t   nsl_kdd_detection.py\n",
-            "index.html\t KDDTrain1.jpg\t\t   NSL_KDD_test.csv\n",
-            "KDDTest1.jpg\t KDDTrain+_20Percent.arff  NSL_KDD_train.csv\n",
-            "KDDTest-21.arff  KDDTrain+_20Percent.txt   NSL_KDD_train_preprocessed.csv\n",
-            "KDDTest-21.txt\t KDDTrain+.arff\t\t   NSL_KDD_train_processed.csv\n",
-            "KDDTest+.arff\t KDDTrain+.csv\n",
-            "KDDTest+.csv\t KDDTrain+.txt\n"
-          ]
-        }
-      ]
-    }
-  ]
-}
+"""Intrusion detection on NSL-KDD (normal vs attack) with an FGSM robustness test.
+
+Run from the folder that contains KDDTrain+.txt and KDDTest+.txt:
+    python ids_fgsm.py
+Or give the data folder:
+    python ids_fgsm.py path/to/02_data
+"""
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
+from sklearn.preprocessing import MinMaxScaler, OneHotEncoder
+
+FEATURES = """duration protocol_type service flag src_bytes dst_bytes land wrong_fragment urgent hot
+num_failed_logins logged_in num_compromised root_shell su_attempted num_root num_file_creations
+num_shells num_access_files num_outbound_cmds is_host_login is_guest_login count srv_count
+serror_rate srv_serror_rate rerror_rate srv_rerror_rate same_srv_rate diff_srv_rate
+srv_diff_host_rate dst_host_count dst_host_srv_count dst_host_same_srv_rate
+dst_host_diff_srv_rate dst_host_same_src_port_rate dst_host_srv_diff_host_rate
+dst_host_serror_rate dst_host_srv_serror_rate dst_host_rerror_rate dst_host_srv_rerror_rate""".split()
+COLUMNS = FEATURES + ["attack", "difficulty"]          # the raw files have 43 values per row
+CATEGORICAL = ["protocol_type", "service", "flag"]
+BINARY = ["land", "logged_in", "root_shell", "is_host_login", "is_guest_login"]
+NUMERIC = [c for c in FEATURES if c not in CATEGORICAL]
+EPSILONS = [0.01, 0.05, 0.1]
+SEED = 42
+
+
+def load(path):
+    df = pd.read_csv(path, header=None)
+    assert df.shape[1] == len(COLUMNS), f"expected {len(COLUMNS)} columns, got {df.shape[1]}"
+    df.columns = COLUMNS
+    y = (df["attack"] != "normal").astype(int).to_numpy()   # normal = 0, attack = 1
+    return df[FEATURES], y                                  # attack and difficulty are NOT inputs
+
+
+class Net(nn.Module):
+    def __init__(self, n_inputs):
+        super().__init__()
+        self.layers = nn.Sequential(nn.Linear(n_inputs, 64), nn.ReLU(), nn.Linear(64, 2))
+
+    def forward(self, x):
+        return self.layers(x)
+
+
+def fgsm(model, X, y, eps, mask):
+    """x_adv = x + eps * sign(dLoss/dx), changing only the masked (continuous) features."""
+    X = X.clone().detach().requires_grad_(True)
+    loss = nn.functional.cross_entropy(model(X), y)
+    grad, = torch.autograd.grad(loss, X)
+    X_adv = X.detach() + eps * grad.sign() * mask
+    # keep changed values between the training minimum (0) and maximum (1)
+    return torch.where(mask.bool(), X_adv.clamp(0, 1), X.detach())
+
+
+def train(X, y, mask, adv_eps=None, epochs=10, batch=256):
+    torch.manual_seed(SEED)
+    model = Net(X.shape[1])
+    opt = torch.optim.Adam(model.parameters(), lr=0.001)
+    for _ in range(epochs):
+        for idx in torch.randperm(len(X)).split(batch):     # mini-batches
+            xb, yb = X[idx], y[idx]
+            x_adv = fgsm(model, xb, yb, adv_eps, mask) if adv_eps else None
+            opt.zero_grad()
+            loss = nn.functional.cross_entropy(model(xb), yb)
+            if adv_eps:                                     # adversarial training
+                loss = (loss + nn.functional.cross_entropy(model(x_adv), yb)) / 2
+            loss.backward()
+            opt.step()
+    return model.eval()
+
+
+def predict(model, X):
+    with torch.no_grad():
+        return model(X).argmax(1).numpy()
+
+
+def score(name, data, y, pred):
+    tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()
+    return {"model": name, "test_data": data,
+            "accuracy": accuracy_score(y, pred), "precision": precision_score(y, pred),
+            "recall": recall_score(y, pred), "f1": f1_score(y, pred),
+            "missed_attacks": fn, "false_alarms": fp}
+
+
+def main():
+    folder = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
+    train_df, y_train = load(folder / "KDDTrain+.txt")
+    test_df, y_test = load(folder / "KDDTest+.txt")
+
+    # fit on training data only, then reuse on test data
+    prep = ColumnTransformer(
+        [("num", MinMaxScaler(), NUMERIC),
+         ("cat", OneHotEncoder(handle_unknown="ignore"), CATEGORICAL)], sparse_threshold=0)
+    A_train = prep.fit_transform(train_df).astype(np.float32)
+    A_test = prep.transform(test_df).astype(np.float32)
+
+    mask = torch.zeros(A_train.shape[1])
+    for i, col in enumerate(NUMERIC):
+        if col not in BINARY:
+            mask[i] = 1
+
+    Xtr, Xte = torch.from_numpy(A_train), torch.from_numpy(A_test)
+    ytr, yte = torch.tensor(y_train), torch.tensor(y_test)
+
+    rf = RandomForestClassifier(n_estimators=100, random_state=SEED, n_jobs=-1).fit(A_train, y_train)
+    normal_nn = train(Xtr, ytr, mask)
+    robust_nn = train(Xtr, ytr, mask, adv_eps=0.1)
+    nets = {"Neural network": normal_nn, "Adversarially trained NN": robust_nn}
+
+    rows = [score("Random Forest", "clean", y_test, rf.predict(A_test))]
+    rows += [score(n, "clean", y_test, predict(m, Xte)) for n, m in nets.items()]
+    for eps in EPSILONS:
+        # white-box: each network is attacked using its own gradients
+        for name, model in nets.items():
+            adv = fgsm(model, Xte, yte, eps, mask)
+            rows.append(score(name, f"FGSM eps={eps}", y_test, predict(model, adv)))
+        # transfer: Random Forest has no gradients, so use examples made from the normal network
+        adv = fgsm(normal_nn, Xte, yte, eps, mask).numpy()
+        rows.append(score("Random Forest", f"transfer FGSM eps={eps}", y_test, rf.predict(adv)))
+
+    print(f"Train rows: {len(y_train)}  Test rows: {len(y_test)}  Inputs: {A_train.shape[1]}")
+    results = pd.DataFrame(rows)
+    print(results.round(4).to_string(index=False))
+    results.round(4).to_csv("results.csv", index=False)
+
+
+if __name__ == "__main__":
+    main()
